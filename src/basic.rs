@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 type Id = u32;
@@ -76,14 +76,12 @@ impl BasicTokenizer {
         let mut ids: Vec<Id> = text.bytes().map(|b| b as Id).collect();
         let mut priority: u32 = 0;
 
-        // Train merges until we hit target size or no merges left
         while self.vocab.len() < vocab_size {
             let stats = get_stats(&ids);
             if stats.is_empty() {
                 break; // nothing to merge
             }
 
-            // Deterministic argmax: by count desc, then by (a,b) ascending
             let ((a, b), _count) = stats
                 .into_iter()
                 .collect::<Vec<((Id, Id), usize)>>()
@@ -126,14 +124,11 @@ impl BasicTokenizer {
         Ok(())
     }
 
-    /// Encode using greedy BPE merges according to learned `rank`.
     pub fn encode(&self, text: &str) -> Result<Vec<Id>, TokenizerError> {
         let mut ids: Vec<Id> = text.bytes().map(|b| b as Id).collect();
 
-        // Precompute a cheap pair->priority accessor; if pair not found, treat as INF
         let prio = |pair: (Id, Id)| -> Option<(Id, u32)> { self.rank.get(&pair).copied() };
 
-        // Greedily merge the *best* (lowest priority) pair that exists; stop when none apply.
         loop {
             if ids.len() < 2 {
                 break;
@@ -159,7 +154,6 @@ impl BasicTokenizer {
         Ok(ids)
     }
 
-    /// Decode ids to string (lossless). Returns Utf8 error if produced bytes aren’t valid UTF-8.
     pub fn decode(&self, ids: &[Id]) -> Result<String, TokenizerError> {
         let mut bytes = Vec::new();
         for &id in ids {
@@ -172,10 +166,8 @@ impl BasicTokenizer {
         String::from_utf8(bytes).map_err(|_| TokenizerError::Utf8)
     }
 
-    /// Persist model (rank + vocab) to JSON with a version header.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), TokenizerError> {
         let mut rank_pairs: Vec<((Id, Id), Id)> = Vec::with_capacity(self.rank.len());
-        // Rebuild in deterministic order by priority
         let mut tmp: Vec<((Id, Id), (Id, u32))> = self.rank.iter().map(|(k, v)| (*k, *v)).collect();
         tmp.sort_by_key(|(_, (_merged, prio))| *prio);
         for (pair, (merged, _prio)) in tmp {
@@ -192,16 +184,12 @@ impl BasicTokenizer {
         Ok(())
     }
 
-    /// Load a saved model.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, TokenizerError> {
         let mut r = BufReader::new(File::open(path)?);
         let mut s = String::new();
         r.read_to_string(&mut s)?;
         let model: ModelFile = serde_json::from_str(&s)?;
-        if model.version != VERSION {
-            // Still accept but you could enforce strict equality if you want.
-        }
-        // rebuild rank hashmap with priorities based on order
+        if model.version != VERSION {}
         let mut rank = HashMap::with_capacity(model.rank.len());
         for (prio, (pair, merged)) in model.rank.iter().enumerate() {
             rank.insert(*pair, (*merged, prio as u32));
@@ -222,8 +210,6 @@ impl BasicTokenizer {
         self.vocab.get(id as usize).map(|v| v.as_slice())
     }
 }
-
-/* ---------- internal helpers ---------- */
 
 fn get_stats(ids: &[Id]) -> BTreeMap<(Id, Id), usize> {
     // BTreeMap for deterministic ordering if counts tie (helps reproducibility)
@@ -253,7 +239,6 @@ fn merge_stream(ids: &[Id], pair: (Id, Id), new_id: Id) -> Vec<Id> {
     out
 }
 
-/* ---------- tests ---------- */
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +251,68 @@ mod tests {
         let ids = t.encode(text).unwrap();
         let out = t.decode(&ids).unwrap();
         assert_eq!(out, text);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn roundtrip_basic() {
+            let mut t = BasicTokenizer::new();
+            t.train("banana bandana", 270).unwrap();
+            let text = "bandana banana";
+            let ids = t.encode(text).unwrap();
+            let out = t.decode(&ids).unwrap();
+            assert_eq!(out, text);
+        }
+
+        #[test]
+        fn deterministic_training() {
+            use super::*;
+
+            let mut a = BasicTokenizer::new();
+            let mut b = BasicTokenizer::new();
+            let data = "abracadabra abracadabra";
+
+            a.train(data, 270).unwrap();
+            b.train(data, 270).unwrap();
+
+            let mut rank_a: Vec<(u32, (Id, Id), Id)> = a
+                .rank
+                .iter()
+                .map(|(&(p0, p1), &(merged, prio))| (prio, (p0, p1), merged))
+                .collect();
+            rank_a.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+
+            let mut rank_b: Vec<(u32, (Id, Id), Id)> = b
+                .rank
+                .iter()
+                .map(|(&(p0, p1), &(merged, prio))| (prio, (p0, p1), merged))
+                .collect();
+            rank_b.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+
+            assert_eq!(rank_a, rank_b, "rank order/content must be identical");
+            assert_eq!(a.vocab, b.vocab, "vocab must be identical");
+        }
+
+        #[test]
+        fn save_load() {
+            let mut t = BasicTokenizer::new();
+            t.train("hello hello hello", 265).unwrap();
+            let ids = t.encode("hello").unwrap();
+            let path = std::env::temp_dir().join("bpe_model.json");
+            t.save(&path).unwrap();
+            let loaded = BasicTokenizer::load(&path).unwrap();
+            assert_eq!(loaded.decode(&ids).unwrap(), "hello");
+        }
+
+        #[test]
+        fn handles_small_text() {
+            let mut t = BasicTokenizer::new();
+            t.train("a", 300).unwrap();
+            let ids = t.encode("a").unwrap();
+            assert_eq!(t.decode(&ids).unwrap(), "a");
+        }
     }
 }
