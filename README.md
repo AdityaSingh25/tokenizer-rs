@@ -10,7 +10,6 @@ A minimal but production-ready implementation of a Byte Pair Encoding (BPE) toke
 - Save/load model as JSON (with versioning).
 - CLI for training, encoding, and decoding.
 
-## Usage
 
 ### Build
 
